@@ -27,8 +27,9 @@
 # none|eval|full; eval, evaluation-only, is the default). The full stale
 # set is tried first (one check, and the only trial that can pass pins
 # that must move jointly, e.g. siblings sharing a ch-flake rev); if it
-# fails, stale targets are tried cumulatively in dependency order, and a
-# failing or unpushed target holds back only the pins onto it: whatever passes
+# fails, stale targets are tried cumulatively in dependency order, in halves
+# split down to single targets, and a failing or unpushed target holds back
+# only the pins onto it: whatever passes
 # advances in one commit and the held-back remainder is reported. The
 # objective is to minimize the number of stale pins, never to bisect a
 # target's history for a partially-newer safe rev. The standalone `check`
@@ -154,7 +155,8 @@ Options:
                         errors only), or full (also builds the flake's
                         checks). The full stale set is tried first; if it
                         fails, targets are tried cumulatively in dependency
-                        order, a failing target holds back only the pins onto it
+                        order, in halves split down to single targets, a
+                        failing target holds back only the pins onto it
                         while the remaining targets are still tried, and
                         whatever passes advances in one commit. The same
                         mode picks the depth of the `check` command (none
@@ -951,14 +953,22 @@ do_update_pins() {
     [ -n "$input" ] || continue
     case " ${fds[*]-} " in *" $fd "*) ;; *) fds+=("$fd") ;; esac
   done <<<"$extlines"
-  # Step-wise checking: try the stale pin targets cumulatively in dependency
-  # order, greedily growing the advancing set. A target whose trial state
-  # fails `nix flake check` is held back alone, because the order is only a
-  # linearization of the DAG, so an unrelated failure must not stop later
-  # targets, and even a dependent of a held target may still advance (its
-  # HEAD can be ahead of our pin regardless). The check arbitrates which
-  # partial states are publishable. We advance a pin to its target's HEAD or
-  # not at all: the goal is fewer stale pins, not smaller staleness.
+  # Cumulative checking: try the stale pin targets in dependency order,
+  # adding consecutive runs of targets to the advancing set. A run whose
+  # trial state fails `nix flake check` is split in two halves, each tried
+  # in turn, down to single targets; a single target that fails is held
+  # back alone. The order is only a linearization of the DAG, so an
+  # unrelated failure must not stop later targets, and even a dependent of
+  # a held target may still advance (its HEAD can be ahead of our pin
+  # regardless). The check arbitrates which partial states are publishable,
+  # and the advancing set always passed one check as a whole. We advance a
+  # pin to its target's HEAD or not at all: the goal is fewer stale pins,
+  # not smaller staleness.
+  #
+  # Halving keeps the number of checks near k*log2(n) for k failing targets
+  # among n. A passing check of a large consumer is slow (a full evaluation
+  # of every NixOS configuration in it), and a failing one usually stops
+  # early, so the passing checks are what bound a converge run.
   #
   # External pins have no sibling HEAD and no unpushed-target concept, so
   # they're tried first as a single pseudo-target ($EXT_PSEUDO_TARGET): a
@@ -988,27 +998,57 @@ do_update_pins() {
       done
       return 0
     }
+    # gate_trial: check_trial, skipping a trial set that already failed.
+    # The check depends only on the trial set, and the halving below
+    # reaches some sets twice: after the first half of the full set
+    # advances, the second half on top of it is the full set again.
+    # Trial sets are always subsequences of stale_targets in order, so the
+    # space-joined list is a faithful key.
+    local -A failed_trials=()
+    gate_trial() {
+      [ -z "${failed_trials[" $* "]+x}" ] || return 1
+      check_trial "$@" && return 0
+      failed_trials[" $* "]=1
+      return 1
+    }
+    # try_run: advance the consecutive targets $@ on top of `advance` if
+    # they pass together; otherwise split them in two halves and try each
+    # in order, holding a single target that fails.
+    try_run() {
+      if gate_trial ${advance[@]+"${advance[@]}"} "$@"; then
+        advance+=("$@")
+        return 0
+      fi
+      if [ $# -eq 1 ]; then
+        held_check+=("$1")
+        local tlabel=$1; [ "$1" = "$EXT_PSEUDO_TARGET" ] && tlabel="external pins"
+        echo "${C_YLW}holding $tlabel (fails nix flake check); trying the remaining targets${C_OFF}"
+        return 0
+      fi
+      local half=$((($# + 1) / 2))
+      local first=("${@:1:half}") second=("${@:half+1}")
+      try_run "${first[@]}"
+      try_run "${second[@]}"
+    }
     # The full stale set is tried first. When everything is publishable
-    # that is one check instead of N, and it is the only trial that can
-    # pass pins that must move jointly: sibling repos each lock shared
-    # deps (ch-flake et al), so advancing only some of them puts two revs
-    # of the shared dep in one closure, which consumers that import its
-    # flakeModule reject ("option ... is already declared"). In that case
-    # every per-target trial fails individually while the union passes.
-    if [ ${#stale_targets[@]} -gt 1 ] && check_trial "${stale_targets[@]}"; then
+    # that is one check, and it is the surest trial for pins that must move
+    # jointly: sibling repos each lock shared deps (caisson et al), so
+    # advancing only some of them puts two revs of the shared dep in one
+    # closure, which consumers that import its flakeModule reject ("option
+    # ... is already declared"). Such pins still advance together later
+    # when they fall in the same passing half, and are held when the
+    # halving separates them.
+    if [ ${#stale_targets[@]} -gt 1 ] && gate_trial "${stale_targets[@]}"; then
       advance=("${stale_targets[@]}")
     else
       [ ${#stale_targets[@]} -gt 1 ] \
-        && echo "${C_YLW}full pin set fails nix flake check; trying targets step-wise${C_OFF}"
-      for t in "${stale_targets[@]}"; do
-        if check_trial ${advance[@]+"${advance[@]}"} "$t"; then
-          advance=(${advance[@]+"${advance[@]}"} "$t")
-        else
-          held_check+=("$t")
-          local tlabel=$t; [ "$t" = "$EXT_PSEUDO_TARGET" ] && tlabel="external pins"
-          echo "${C_YLW}holding $tlabel (fails nix flake check); trying the remaining targets${C_OFF}"
-        fi
-      done
+        && echo "${C_YLW}full pin set fails nix flake check; trying the targets in halves${C_OFF}"
+      local siblings=("${stale_targets[@]}")
+      if [ "${stale_targets[0]}" = "$EXT_PSEUDO_TARGET" ]; then
+        try_run "$EXT_PSEUDO_TARGET"
+        siblings=("${stale_targets[@]:1}")
+      fi
+      [ ${#siblings[@]} -eq 0 ] || try_run "${siblings[@]}"
     fi
   fi
   local held_report="" hc
