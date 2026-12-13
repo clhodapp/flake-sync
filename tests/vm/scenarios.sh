@@ -1122,4 +1122,111 @@ case $out in *"src "*) fail "src is not a flake and should not be listed: $out" 
 echo "ok: an absent non-flake pinned by an absent repo is dropped before any lock is read"
 git submodule -q update --init projects/app projects/src
 
+echo "=== 29. a failing check is narrowed in halves, so few failing targets among many cost few checks"
+out=$($FS converge 2>&1) || { printf 'output was:\n%s\n' "$out" >&2; fail "test setup: converge before the wide consumer"; }
+# Eight leaf repos w1..w8, each exporting v = 1, and an external repo
+# ext2. The consumer `wide` forces the checks of all of them, and asserts
+# that w1 and w2 export the same v, so the two move jointly.
+mkhub() { # name, flake.nix text, lock? -> a pushed hub repo
+  local d; d=$(mktemp -d)/$1
+  git init -q "$d"
+  printf '%s\n' "$2" >"$d/flake.nix"
+  echo "$1 v1" >"$d/README.md"
+  git -C "$d" add -A
+  [ -z "${3:-}" ] || nix flake lock "$d" >/dev/null 2>"$WORK/../mkhub.err" || { cat "$WORK/../mkhub.err" >&2; fail "test setup: locking $1"; }
+  git -C "$d" add -A
+  git -C "$d" commit -qm "init $1"
+  git init -q --bare "$HUB/$1.git"
+  git -C "$d" push -q "file://$HUB/$1.git" main
+}
+leaf_ok='{ outputs = _: { v = 1; }; }'
+wides="w1 w2 w3 w4 w5 w6 w7 w8"
+mkhub ext2 "$leaf_ok"
+wide_inputs=""
+for w in $wides; do
+  mkhub "$w" "$leaf_ok"
+  wide_inputs+="  inputs.$w.url = \"git+file://$HUB/$w.git\";"$'\n'
+done
+mkhub wide "{
+$wide_inputs  inputs.ext2.url = \"git+file://$HUB/ext2.git\";
+  outputs = inputs: assert (inputs.w1.v or 0) == (inputs.w2.v or 0); {
+    checks = builtins.foldl' (acc: n: acc // (inputs.\${n}.checks or { })) { } [ $(for w in $wides; do printf '"%s" ' "$w"; done)\"ext2\" ];
+  };
+}" lock
+for w in $wides wide; do
+  git submodule -q add "file://$HUB/$w.git" "projects/$w"
+done
+git commit -qm "feat: add the wide consumer and its leaf repos"
+out=$($FS converge 2>&1) || { printf 'output was:\n%s\n' "$out" >&2; fail "test setup: converge with the wide consumer"; }
+assert_converged "converged with the wide consumer"
+set_leaf() { # repo, flake.nix text: commit a new head of a leaf repo
+  printf '%s\n' "$2" >"projects/$1/flake.nix"
+  echo "$1 moved" >>"projects/$1/README.md"
+  git -C "projects/$1" commit -aqm "feat: move $1"
+}
+wide_checks() { grep -c 'nix flake check [^ ]*/projects/wide ' <<<"$1" || true; }
+
+# One failing target (w5) among eight, with the jointly moving pair w1 and
+# w2 in the first half. The full set fails, w1..w4 pass together, the
+# second half on top of them is the full set and is not checked again,
+# w5 w6 fail, w5 fails alone and is held, w6 passes, w7 w8 pass: six
+# checks.
+set_leaf w1 '{ outputs = _: { v = 2; }; }'
+set_leaf w2 '{ outputs = _: { v = 2; }; }'
+set_leaf w5 '{ outputs = _: throw "w5 exploded"; }'
+for w in w3 w4 w6 w7 w8; do set_leaf "$w" "$leaf_ok"; done
+rc=0; out=$($FS converge 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail "converge should report the held w5 pin"
+expect_contains "$out" "trying the targets in halves" "the failing full set is narrowed in halves"
+expect_contains "$out" "holding w5 (fails nix flake check)" "the failing target is held"
+n=$(wide_checks "$out")
+[ "$n" -eq 6 ] || { printf 'output was:\n%s\n' "$out" >&2; fail "one failing target among eight should cost six checks of wide, took $n"; }
+for w in w1 w2 w3 w4 w6 w7 w8; do
+  [ "$(lock_rev projects/wide "$w")" = "$(head_rev "projects/$w")" ] || fail "wide should advance its $w pin"
+done
+[ "$(lock_rev projects/wide w5)" != "$(head_rev projects/w5)" ] || fail "wide must not pin the failing w5 rev"
+echo "ok: one failing target among eight held in six checks; the jointly moving pair advanced together"
+set_leaf w5 "$leaf_ok"
+out=$($FS converge 2>&1) || { printf 'output was:\n%s\n' "$out" >&2; fail "converge after fixing w5"; }
+assert_converged "converged after fixing w5"
+
+# Every target fails: each is held alone, and nothing advances.
+for w in $wides; do set_leaf "$w" "{ outputs = _: throw \"$w exploded\"; }"; done
+rc=0; out=$($FS converge 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail "converge should fail when every target fails"
+expect_contains "$out" "no pins advanced in wide" "nothing advances when every target fails"
+for w in $wides; do
+  expect_contains "$out" "holding $w (fails nix flake check)" "$w is held"
+done
+n=$(wide_checks "$out")
+[ "$n" -le 16 ] || fail "eight failing targets should cost at most sixteen checks of wide, took $n"
+for w in $wides; do set_leaf "$w" "$leaf_ok"; done
+out=$($FS converge 2>&1) || { printf 'output was:\n%s\n' "$out" >&2; fail "converge after fixing every leaf"; }
+assert_converged "converged after fixing every leaf"
+
+# The external pins fail as one unit and are tried alone before the
+# sibling targets, which are then narrowed in halves on a clean base.
+side=$(mktemp -d)/ext2
+git clone -q "$HUB/ext2.git" "$side"
+printf '%s\n' '{ outputs = _: throw "ext2 exploded"; }' >"$side/flake.nix"
+git -C "$side" commit -aqm "feat: break ext2"
+git -C "$side" push -q
+set_leaf w3 '{ outputs = _: throw "w3 exploded"; }'
+set_leaf w4 "$leaf_ok"
+rc=0; out=$($FS --with-external converge 2>&1) || rc=$?
+[ "$rc" -ne 0 ] || fail "converge should report the held external and w3 pins"
+expect_contains "$out" "holding external pins (fails nix flake check)" "the failing external pins are held as one unit"
+expect_contains "$out" "holding w3 (fails nix flake check)" "the failing sibling target is held"
+[ "$(lock_rev projects/wide w4)" = "$(head_rev projects/w4)" ] || fail "wide should advance its w4 pin"
+[ "$(lock_rev projects/wide w3)" != "$(head_rev projects/w3)" ] || fail "wide must not pin the failing w3 rev"
+[ "$(lock_rev projects/wide ext2)" != "$(git -C "$side" rev-parse HEAD)" ] || fail "wide must not pin the failing ext2 rev"
+echo "ok: external pins held as one unit; sibling targets narrowed on a clean base"
+printf '%s\n' "$leaf_ok" >"$side/flake.nix"
+git -C "$side" commit -aqm "fix: ext2 works again"
+git -C "$side" push -q
+set_leaf w3 "$leaf_ok"
+out=$($FS --with-external converge 2>&1) || { printf 'output was:\n%s\n' "$out" >&2; fail "converge after fixing ext2 and w3"; }
+out=$($FS --with-external status)
+expect_contains "$out" "Converged" "converged with external pins after fixing ext2 and w3"
+
 echo "ALL SCENARIOS PASSED"

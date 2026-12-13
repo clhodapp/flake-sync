@@ -647,9 +647,12 @@ of the store prints its path.
   matches the recorded pointer before doing this in a checkout you don't
   own).
 - **Pins advance only to pushed revs, and only past the check gate, but a
-  pin that can't advance holds back only itself.** Stale targets are tried
-  cumulatively in dependency order; one that fails the check (or whose rev
-  is unpushed) is held individually while sibling pins still advance in a
+  pin that can't advance holds back only itself.** The full stale set is
+  tried first. If it fails, stale targets are tried cumulatively in
+  dependency order, in halves: a half that passes the check advances, and a
+  half that fails is split again, down to single targets. A target that
+  fails the check alone (or whose rev is unpushed) is held individually
+  while sibling pins still advance in a
   partial commit that gets pushed, so progress flows around the failure.
   The action then exits nonzero and reports what was held; rerunning after
   the cause is fixed picks the rest up. `holding pins to unpushed` entries
@@ -658,7 +661,9 @@ of the store prints its path.
   search a target's history for an intermediate rev that would pass.
 - **The default check gate is one evaluation per attempted pin
   advance**: `nix flake check --no-build` on the consumer with the
-  proposed overrides. `--check=full` also builds the checks (CI-grade;
+  proposed overrides. With k failing targets among n, the halving costs
+  about k·log2(n) evaluations after the full set fails, and a set that
+  already failed is not evaluated again. `--check=full` also builds the checks (CI-grade;
   builds offload to nix remote builders transparently); `--check=none`
   skips validation entirely.
 - **Flakes must evaluate against a read-only store.** `--no-build` sets
@@ -699,7 +704,7 @@ of the store prints its path.
   sibling target.** All of a repo's stale external inputs are checked
   together as a single step; if that step fails `nix flake check`, only the
   external pins are held back (reported as `external pins` in the held-back
-  message) and the sibling pins still get separate trials on a clean base.
+  message) and the sibling pins are then tried in halves on a clean base.
   There is no per-external-input isolation: one bad external input holds
   back all of that repo's external inputs together.
 
